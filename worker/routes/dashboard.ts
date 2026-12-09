@@ -50,3 +50,20 @@ dashboardRoutes.get('/', async (c) => {
     recent: (recent.results ?? []).map(serializeTransaction),
   })
 })
+
+dashboardRoutes.get('/monthly', async (c) => {
+  const { id: userId } = c.get('user' as never) as { id: string }
+  const startDate = c.req.query('startDate')
+  const endDate = c.req.query('endDate')
+  if (!startDate || !endDate || !/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+    return c.json({ error: 'Valid startDate and endDate are required' }, 400)
+  }
+  const rows = await c.env.DB.prepare(
+    'SELECT substr(date, 1, 7) AS month, ' +
+    "COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS income, " +
+    "COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS expense, " +
+    "COALESCE(SUM(CASE WHEN type = 'investment' THEN amount ELSE 0 END), 0) AS investment " +
+    'FROM transactions WHERE userId = ?1 AND date >= ?2 AND date <= ?3 GROUP BY month ORDER BY month'
+  ).bind(userId, startDate, endDate).all<Record<string, unknown>>()
+  return c.json({ months: rows.results ?? [] })
+})

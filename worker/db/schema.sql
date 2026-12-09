@@ -210,3 +210,91 @@ CREATE TABLE IF NOT EXISTS reminder_log (
 
 CREATE INDEX IF NOT EXISTS idx_reminder_log_user ON reminder_log(userId);
 CREATE INDEX IF NOT EXISTS idx_reminder_log_sent ON reminder_log(sentAt);
+
+-- ─── Accounts, categories, transfers, phone push ─────────────────────────────
+CREATE TABLE IF NOT EXISTS accounts (
+  id             TEXT    PRIMARY KEY,
+  userId         TEXT    NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name           TEXT    NOT NULL,
+  kind           TEXT    NOT NULL CHECK(kind IN ('bank', 'card', 'cash')),
+  openingBalance REAL    NOT NULL DEFAULT 0,
+  archived       INTEGER NOT NULL DEFAULT 0,
+  sortOrder      INTEGER NOT NULL DEFAULT 0,
+  createdAt      TEXT    NOT NULL,
+  updatedAt      TEXT    NOT NULL,
+  UNIQUE(userId, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_accounts_user ON accounts(userId, archived, sortOrder);
+
+CREATE TABLE IF NOT EXISTS categories (
+  id        TEXT    PRIMARY KEY,
+  userId    TEXT    NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name      TEXT    NOT NULL,
+  type      TEXT    NOT NULL CHECK(type IN ('expense', 'income', 'investment')),
+  icon      TEXT    NOT NULL DEFAULT 'circle',
+  archived  INTEGER NOT NULL DEFAULT 0,
+  sortOrder INTEGER NOT NULL DEFAULT 0,
+  createdAt TEXT    NOT NULL,
+  updatedAt TEXT    NOT NULL,
+  UNIQUE(userId, type, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_categories_user ON categories(userId, type, archived, sortOrder);
+
+CREATE TABLE IF NOT EXISTS transfers (
+  id            TEXT PRIMARY KEY,
+  userId        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  date          TEXT NOT NULL,
+  fromAccountId TEXT NOT NULL REFERENCES accounts(id),
+  toAccountId   TEXT NOT NULL REFERENCES accounts(id),
+  amount        REAL NOT NULL CHECK(amount > 0),
+  note          TEXT NOT NULL DEFAULT '',
+  createdAt     TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_transfers_user_date ON transfers(userId, date DESC, createdAt DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS expo_push_tokens (
+  token       TEXT PRIMARY KEY,
+  userId      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  deviceLabel TEXT NOT NULL DEFAULT '',
+  createdAt   TEXT NOT NULL,
+  updatedAt   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_expo_push_tokens_user ON expo_push_tokens(userId);
+
+-- ─── Lending and borrowing ───────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS loans (
+  id        TEXT PRIMARY KEY,
+  userId    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  direction TEXT NOT NULL CHECK(direction IN ('lent', 'borrowed')),
+  kind      TEXT NOT NULL CHECK(kind IN ('person', 'lender')),
+  name      TEXT NOT NULL,
+  rateType  TEXT NOT NULL DEFAULT 'none' CHECK(rateType IN ('none', 'monthly', 'yearly')),
+  rate      REAL NOT NULL DEFAULT 0 CHECK(rate >= 0),
+  dueDate   TEXT,
+  note      TEXT NOT NULL DEFAULT '',
+  settledOn TEXT,
+  createdAt TEXT NOT NULL,
+  updatedAt TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_loans_user ON loans(userId, direction, settledOn);
+
+CREATE TABLE IF NOT EXISTS loan_entries (
+  id        TEXT PRIMARY KEY,
+  userId    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  loanId    TEXT NOT NULL REFERENCES loans(id) ON DELETE CASCADE,
+  date      TEXT NOT NULL,
+  kind      TEXT NOT NULL CHECK(kind IN ('principal', 'payment', 'writeoff')),
+  principal REAL NOT NULL DEFAULT 0 CHECK(principal >= 0),
+  interest  REAL NOT NULL DEFAULT 0 CHECK(interest >= 0),
+  accountId TEXT REFERENCES accounts(id),
+  note      TEXT NOT NULL DEFAULT '',
+  createdAt TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_loan_entries_loan ON loan_entries(loanId, date);
+CREATE INDEX IF NOT EXISTS idx_loan_entries_user_date ON loan_entries(userId, date DESC, createdAt DESC, id DESC);

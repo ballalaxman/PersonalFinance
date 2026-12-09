@@ -16,6 +16,11 @@ import { processReminders } from './reminders'
 import { pushRoutes } from './routes/push'
 import { dashboardRoutes } from './routes/dashboard'
 import { habitRoutes } from './routes/habits'
+import { accountRoutes } from './routes/accounts'
+import { categoryRoutes } from './routes/categories'
+import { transferRoutes } from './routes/transfers'
+import { activityRoutes } from './routes/activity'
+import { loanRoutes } from './routes/loans'
 
 export interface Env {
   DB: D1Database
@@ -51,7 +56,7 @@ app.route('/api/auth', authRoutes)
 // ─── Protected routes ────────────────────────────────────────────────────────
 // requireAuth runs before every handler in these route groups.
 
-for (const path of ['state', 'dashboard', 'transactions', 'preferences', 'documents', 'tags', 'rules', 'recurring', 'push', 'habits']) {
+for (const path of ['state', 'dashboard', 'transactions', 'preferences', 'documents', 'tags', 'rules', 'recurring', 'push', 'habits', 'accounts', 'categories', 'transfers', 'activity', 'loans']) {
   app.use(`/api/${path}`, requireAuth)
   app.use(`/api/${path}/*`, requireAuth)
 }
@@ -66,6 +71,11 @@ app.route('/api/rules', ruleRoutes)
 app.route('/api/recurring', recurringRoutes)
 app.route('/api/push', pushRoutes)
 app.route('/api/habits', habitRoutes)
+app.route('/api/accounts', accountRoutes)
+app.route('/api/categories', categoryRoutes)
+app.route('/api/transfers', transferRoutes)
+app.route('/api/activity', activityRoutes)
+app.route('/api/loans', loanRoutes)
 
 // ─── Fallback ────────────────────────────────────────────────────────────────
 

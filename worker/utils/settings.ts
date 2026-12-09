@@ -44,6 +44,11 @@ export async function getSettings(
   return result
 }
 
+export async function getTimezone(db: D1Database, userId: string): Promise<string> {
+  const settings = await getSettings(db, userId)
+  return typeof settings.timezone === 'string' ? settings.timezone : 'UTC'
+}
+
 /**
  * Upsert one or more settings keys for a specific user.
  */

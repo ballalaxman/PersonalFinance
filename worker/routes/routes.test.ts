@@ -7,6 +7,9 @@ import { preferencesRoutes } from './preferences'
 import { habitRoutes } from './habits'
 import { pushRoutes } from './push'
 import { documentRoutes } from './documents'
+import { transferRoutes } from './transfers'
+import { activityRoutes } from './activity'
+import { loanRoutes } from './loans'
 
 interface Executed { sql: string; args: unknown[] }
 
@@ -251,5 +254,124 @@ describe('receipt upload', () => {
     expect(link?.args[0]).toBe('t1')
     expect(link?.args[2]).toBe('user-1')
     expect(executed.some((e) => e.sql.startsWith('UPDATE transactions SET receipt = 1'))).toBe(true)
+  })
+})
+
+describe('recurring schedules: pause and drift', () => {
+  const json = (body: unknown) => ({ body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } })
+
+  it('moves a resumed schedule to its next date instead of back-filling the pause', async () => {
+    const paused = { ...storedSchedule, cadence: 'weekly', dayOfMonth: null, nextDueDate: '2020-01-06', active: 0 }
+    const { db, executed } = fakeDb({ 'FROM recurring_schedules WHERE id': paused })
+    const request = appWith('/api/recurring', recurringRoutes as never, db)
+    const res = await request('/api/recurring/s1', { method: 'PATCH', ...json({ active: true }) })
+    expect(res.status).toBe(200)
+    const update = executed.find((e) => e.sql.startsWith('UPDATE recurring_schedules'))
+    expect(String(update?.args[8]) >= new Date(Date.now() - 2 * 86_400_000).toISOString().slice(0, 10)).toBe(true)
+  })
+
+  it('stores the start day for a quarterly schedule', async () => {
+    const { db, executed } = fakeDb()
+    const request = appWith('/api/recurring', recurringRoutes as never, db)
+    const res = await request('/api/recurring', { method: 'POST', ...json({
+      name: 'Insurance', transactionType: 'expense', category: 'Insurance', amount: 3000,
+      cadence: 'quarterly', startDate: '2026-01-31', nextDueDate: '2026-01-31',
+    }) })
+    expect(res.status).toBe(201)
+    expect(executed.find((e) => e.sql.startsWith('INSERT INTO recurring_schedules'))?.args[9]).toBe(31)
+  })
+})
+
+describe('mobile transactions', () => {
+  const json = (body: unknown) => ({ body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } })
+  const tea = { id: 'phone-entry-0001', date: '2026-09-01', merchant: 'Tea Stall', category: 'Food & Dining', amount: 20, type: 'expense', account: 'Cash', applyRules: false }
+
+  it('returns the saved entry when a phone retries the same id', async () => {
+    const saved = { ...tea, userId: 'user-1', tags: '[]', receipt: 0 }
+    const { db, executed } = fakeDb({ 'FROM transactions t WHERE id = ?1': saved })
+    const request = appWith('/api/transactions', transactionRoutes as never, db)
+    const res = await request('/api/transactions', { method: 'POST', ...json(tea) })
+    expect(res.status).toBe(200)
+    expect(executed.some((e) => e.sql.startsWith('INSERT INTO transactions'))).toBe(false)
+  })
+
+  it('keeps the chosen category when rules are switched off', async () => {
+    const { db, executed } = fakeDb()
+    const request = appWith('/api/transactions', transactionRoutes as never, db)
+    const res = await request('/api/transactions', { method: 'POST', ...json(tea) })
+    expect(res.status).toBe(201)
+    expect(executed.some((e) => e.sql.includes('FROM rules'))).toBe(false)
+    expect(executed.find((e) => e.sql.startsWith('INSERT INTO transactions'))?.args[0]).toBe('phone-entry-0001')
+  })
+})
+
+describe('transfers and activity', () => {
+  const json = (body: unknown) => ({ body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } })
+
+  it('refuses a transfer into the same account', async () => {
+    const { db } = fakeDb()
+    const request = appWith('/api/transfers', transferRoutes as never, db)
+    const res = await request('/api/transfers', { method: 'POST', ...json({ date: '2026-09-01', fromAccountId: 'a', toAccountId: 'a', amount: 10 }) })
+    expect(res.status).toBe(422)
+  })
+
+  it('refuses accounts the user does not own', async () => {
+    const { db } = fakeDb({ 'FROM accounts WHERE userId': { n: 1 } })
+    const request = appWith('/api/transfers', transferRoutes as never, db)
+    const res = await request('/api/transfers', { method: 'POST', ...json({ date: '2026-09-01', fromAccountId: 'a', toAccountId: 'b', amount: 10 }) })
+    expect(res.status).toBe(404)
+  })
+
+  it('lists only transfers, with named columns, when asked for transfers', async () => {
+    const { db, executed } = fakeDb()
+    const request = appWith('/api/activity', activityRoutes as never, db)
+    const res = await request('/api/activity?type=transfer&startDate=2026-09-01&endDate=2026-09-30', { method: 'GET' })
+    expect(res.status).toBe(200)
+    const list = executed.find((e) => e.sql.includes('FROM transfers'))
+    expect(list?.sql).toContain("'transfer' AS type")
+    expect(list?.sql).not.toContain('FROM transactions')
+  })
+})
+
+describe('lending and borrowing', () => {
+  const json = (body: unknown) => ({ body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } })
+  const storedLoan = {
+    id: 'loan-1', userId: 'user-1', direction: 'lent', kind: 'person', name: 'Ravi', rateType: 'monthly', rate: 2,
+    dueDate: null, note: '', settledOn: null, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
+  }
+
+  it('records the first amount with the loan and leaves accounts alone by default', async () => {
+    const { db, executed } = fakeDb()
+    const request = appWith('/api/loans', loanRoutes as never, db)
+    const res = await request('/api/loans', { method: 'POST', ...json({ direction: 'borrowed', name: 'Kiran', date: '2026-09-01', amount: 5000 }) })
+    expect(res.status).toBe(201)
+    expect(executed.find((e) => e.sql.startsWith('INSERT INTO loans'))?.args.slice(2, 8)).toEqual(['borrowed', 'person', 'Kiran', 'none', 0, null])
+    const first = executed.find((e) => e.sql.startsWith('INSERT INTO loan_entries'))
+    expect(first?.args.slice(3, 6)).toEqual(['2026-09-01', 5000, null])
+  })
+
+  it('refuses a repayment larger than what is pending', async () => {
+    const { db, executed } = fakeDb({ 'FROM loans WHERE id': storedLoan })
+    const request = appWith('/api/loans', loanRoutes as never, db)
+    const res = await request('/api/loans/loan-1/entries', { method: 'POST', ...json({ date: '2026-09-01', kind: 'payment', principal: 1000 }) })
+    expect(res.status).toBe(422)
+    expect(executed.some((e) => e.sql.startsWith('INSERT INTO loan_entries'))).toBe(false)
+  })
+
+  it('refuses interest on money given', async () => {
+    const { db } = fakeDb({ 'FROM loans WHERE id': storedLoan })
+    const request = appWith('/api/loans', loanRoutes as never, db)
+    const res = await request('/api/loans/loan-1/entries', { method: 'POST', ...json({ date: '2026-09-01', kind: 'principal', principal: 1000, interest: 50 }) })
+    expect(res.status).toBe(422)
+  })
+
+  it('shows loan money in the list only when no type or category filter is set', async () => {
+    const { db, executed } = fakeDb()
+    const request = appWith('/api/activity', activityRoutes as never, db)
+    await request('/api/activity', { method: 'GET' })
+    expect(executed.find((e) => e.sql.includes('UNION ALL'))?.sql).toContain('FROM loan_entries e JOIN loans l')
+    executed.length = 0
+    await request('/api/activity?type=expense', { method: 'GET' })
+    expect(executed.some((e) => e.sql.includes('loan_entries'))).toBe(false)
   })
 })

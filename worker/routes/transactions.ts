@@ -6,10 +6,12 @@ import { newId, now } from '../utils/id'
 import { decodeTransactionTags, serializeTransaction, TX_COLUMNS } from '../utils/transactions'
 import { applyRuleSet, type RuleRow } from '../utils/rules'
 import { isoDate } from '../utils/validation'
+import { AFTER_CURSOR, cursorValues, decodeCursor, encodeCursor } from '../utils/cursor'
 
 export const transactionRoutes = new Hono<{ Bindings: Env }>()
 
 const txSchema = z.object({
+  id:       z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).optional(),
   date:     isoDate,
   merchant: z.string().min(1).max(200),
   category: z.string().min(1).default('Needs review'),
@@ -21,32 +23,13 @@ const txSchema = z.object({
   source:   z.string().default('manual'),
   // Set after the user was told a look-alike exists and chose to save anyway
   allowDuplicate: z.boolean().default(false),
+  applyRules: z.boolean().default(true),
 })
 
-const updateTxSchema = txSchema.omit({ source: true }).partial().refine(
+const updateTxSchema = txSchema.omit({ id: true, source: true, applyRules: true }).partial().refine(
   (value) => Object.keys(value).length > 0,
   'At least one field is required'
 )
-
-function encodeCursor(row: { date: string; createdAt: string; id: string }): string {
-  return btoa(JSON.stringify([row.date, row.createdAt, row.id]))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '')
-}
-
-function decodeCursor(value: string): [string, string, string] | null {
-  try {
-    const normalized = value.replace(/-/g, '+').replace(/_/g, '/')
-    const padded = normalized + '='.repeat((4 - normalized.length % 4) % 4)
-    const parsed = JSON.parse(atob(padded))
-    return Array.isArray(parsed) && parsed.length === 3 && parsed.every((v) => typeof v === 'string')
-      ? parsed as [string, string, string]
-      : null
-  } catch {
-    return null
-  }
-}
 
 // Helper: apply this user's enabled rules, oldest first so later rules win
 async function applyRules(
@@ -106,8 +89,8 @@ transactionRoutes.get('/', async (c) => {
   ).bind(...values).first<{ count: number; income: number; expense: number; investment: number }>()
 
   if (cursor) {
-    conditions.push('(date < ? OR (date = ? AND createdAt < ?) OR (date = ? AND createdAt = ? AND id < ?))')
-    values.push(cursor[0], cursor[0], cursor[1], cursor[0], cursor[1], cursor[2])
+    conditions.push(AFTER_CURSOR)
+    values.push(...cursorValues(cursor))
   }
 
   values.push(limit + 1)
@@ -155,9 +138,17 @@ transactionRoutes.post('/', async (c) => {
   }
 
   const data = parsed.data
+  const db = c.env.DB
+
+  // A client-chosen id makes a retried save return the first result instead of adding it twice
+  if (data.id) {
+    const saved = await db.prepare(`SELECT ${TX_COLUMNS} FROM transactions t WHERE id = ?1`).bind(data.id).first<Record<string, unknown>>()
+    if (saved && saved.userId === userId) return c.json({ transaction: serializeTransaction(saved) })
+    if (saved) return c.json({ error: 'Id already in use' }, 409)
+  }
+
   // Fingerprint is scoped per user — same transaction can exist for different users
   const fingerprint = buildFingerprint(data.date, data.merchant, data.amount, data.account)
-  const db = c.env.DB
 
   const existing = await db
     .prepare('SELECT id FROM transactions WHERE userId = ?1 AND fingerprint = ?2')
@@ -166,8 +157,10 @@ transactionRoutes.post('/', async (c) => {
 
   if (existing && !data.allowDuplicate) return c.json({ error: 'Duplicate transaction', duplicate: true }, 409)
 
-  const { category, tags } = await applyRules(db, userId, data.merchant, data.category, normalizeTags(data.tags))
-  const id = newId()
+  const { category, tags } = data.applyRules
+    ? await applyRules(db, userId, data.merchant, data.category, normalizeTags(data.tags))
+    : { category: data.category, tags: normalizeTags(data.tags) }
+  const id = data.id ?? newId()
   const createdAt = now()
   // A look-alike the user chose to keep gets its own fingerprint, so the unique index allows it
   const storedFingerprint = existing ? `${fingerprint}|${id}` : fingerprint

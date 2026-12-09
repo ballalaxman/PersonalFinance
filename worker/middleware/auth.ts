@@ -33,7 +33,7 @@ export async function requireAuth(c: Context<{ Bindings: Env }>, next: Next) {
   }
 
   // Make user info available to route handlers via c.get('user')
-  c.set('user' as never, { id: payload.sub, email: payload.email, name: payload.name })
+  c.set('user' as never, { id: payload.sub, email: payload.email, name: payload.name, client: payload.client })
 
   await next()
 }

@@ -10,7 +10,7 @@ export default defineConfig({
     setupFiles: './src/test/setup.ts',
     css: true,
     // Other tools' worktrees and scratch checks are not part of this suite
-    exclude: ['**/node_modules/**', '**/dist/**', '.kilo/**', '.tmp-verify/**'],
+    exclude: ['**/node_modules/**', '**/dist/**', '.kilo/**', '.tmp-verify/**', 'mobile/**'],
   },
   resolve: {
     alias: {

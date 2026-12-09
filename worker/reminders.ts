@@ -2,6 +2,7 @@ import type { Env } from './index'
 import { getSettings } from './utils/settings'
 import { localDateForTimezone } from './utils/recurrence'
 import { sendPush, type PushSubscriptionKeys, type VapidKeys } from './utils/webpush'
+import { sendExpoPush } from './utils/expoPush'
 import {
   isInNoticeWindow, localHour, pendingHabits, planBillReminder, planHabitReminder,
   type DueBill, type HabitForReminder, type PushMessage, type UpcomingBill,
@@ -45,6 +46,21 @@ export async function deliverToUser(env: Env, keys: VapidKeys, userId: string, m
     }
   }
   return result
+}
+
+export async function deliverToPhones(env: Env, userId: string, message: PushMessage): Promise<DeliveryResult> {
+  const rows = await env.DB.prepare('SELECT token FROM expo_push_tokens WHERE userId = ?1').bind(userId).all<{ token: string }>()
+  const tokens = (rows.results ?? []).map((r) => r.token)
+  try {
+    const result = await sendExpoPush(tokens, message)
+    if (result.gone.length) {
+      await env.DB.batch(result.gone.map((t) => env.DB.prepare('DELETE FROM expo_push_tokens WHERE token = ?1').bind(t)))
+    }
+    return { sent: result.sent, failed: result.failed, removed: result.gone.length }
+  } catch (err) {
+    console.error('[reminders] phone push failed', err instanceof Error ? err.message : err)
+    return { sent: 0, failed: tokens.length, removed: 0 }
+  }
 }
 
 async function alreadySent(env: Env, kind: string, refId: string, forDate: string): Promise<boolean> {
@@ -119,9 +135,9 @@ async function habitReminder(env: Env, userId: string, today: string) {
  */
 export async function processReminders(env: Env, at = new Date()): Promise<{ users: number; sent: number }> {
   const keys = vapidKeysFromEnv(env)
-  if (!keys) return { users: 0, sent: 0 }
-
-  const users = await env.DB.prepare('SELECT DISTINCT userId FROM push_subscriptions LIMIT 1000').all<{ userId: string }>()
+  const users = await env.DB.prepare(
+    `SELECT userId FROM push_subscriptions${keys ? '' : ' WHERE 0'} UNION SELECT userId FROM expo_push_tokens LIMIT 1000`
+  ).all<{ userId: string }>()
   let sent = 0
   for (const { userId } of users.results ?? []) {
     try {
@@ -138,7 +154,9 @@ export async function processReminders(env: Env, at = new Date()): Promise<{ use
 
       for (const plan of plans) {
         if (!plan.message) continue
-        const result = await deliverToUser(env, keys, userId, plan.message)
+        const web = keys ? await deliverToUser(env, keys, userId, plan.message) : { sent: 0, failed: 0, removed: 0 }
+        const phone = await deliverToPhones(env, userId, plan.message)
+        const result = { sent: web.sent + phone.sent, failed: web.failed + phone.failed }
         // Record once delivered, or once no devices remain; transient failures retry on the next run.
         if (result.sent > 0 || result.failed === 0) await markSent(env, userId, plan.log, at.toISOString())
         sent += result.sent

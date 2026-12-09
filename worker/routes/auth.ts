@@ -8,6 +8,19 @@ import { requireAuth } from '../middleware/auth'
 
 export const authRoutes = new Hono<{ Bindings: Env }>()
 authRoutes.use('/me', requireAuth)
+authRoutes.use('/refresh', requireAuth)
+
+const WEB_SESSION = 60 * 60 * 24 * 7
+const MOBILE_SESSION = 60 * 60 * 24 * 60
+
+/** Phones stay signed in longer and lock with the device's own biometrics instead. */
+function sessionToken(user: { id: string; email: string; name: string }, client: 'mobile' | undefined, secret: string) {
+  return signJWT(
+    { sub: user.id, email: user.email, name: user.name, ...(client ? { client } : {}) },
+    secret,
+    client === 'mobile' ? MOBILE_SESSION : WEB_SESSION,
+  )
+}
 
 // ─── Validation schemas ──────────────────────────────────────────────────────
 
@@ -20,6 +33,7 @@ const registerSchema = z.object({
 const loginSchema = z.object({
   email: z.string().email().toLowerCase().trim(),
   password: z.string().min(1),
+  client: z.enum(['web', 'mobile']).optional(),
 })
 
 /**
@@ -130,10 +144,7 @@ authRoutes.post('/login', async (c) => {
   const secret = c.env.JWT_SECRET
   if (!secret) return c.json({ error: 'Server configuration error' }, 500)
 
-  const token = await signJWT(
-    { sub: user.id, email: user.email, name: user.name },
-    secret
-  )
+  const token = await sessionToken(user, parsed.data.client === 'mobile' ? 'mobile' : undefined, secret)
 
   return c.json({
     token,
@@ -150,4 +161,16 @@ authRoutes.get('/me', async (c) => {
   const user = c.get('user' as never) as { id: string; email: string; name: string } | undefined
   if (!user) return c.json({ error: 'Unauthorized' }, 401)
   return c.json({ user })
+})
+
+// ─── POST /api/auth/refresh ──────────────────────────────────────────────────
+
+authRoutes.post('/refresh', async (c) => {
+  const user = c.get('user' as never) as { id: string; email: string; name: string; client?: 'mobile' } | undefined
+  if (!user) return c.json({ error: 'Unauthorized' }, 401)
+  const row = await c.env.DB.prepare('SELECT id, email, name, createdAt FROM users WHERE id = ?1')
+    .bind(user.id).first<{ id: string; email: string; name: string; createdAt: string }>()
+  if (!row) return c.json({ error: 'Unauthorized' }, 401)
+  const token = await sessionToken(row, user.client, c.env.JWT_SECRET)
+  return c.json({ token, user: row })
 })

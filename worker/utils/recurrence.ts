@@ -41,3 +41,18 @@ export function localDateForTimezone(now: Date, timezone: string): string {
     return now.toISOString().slice(0, 10)
   }
 }
+
+const MONTH_BASED: Cadence[] = ['monthly', 'quarterly', 'annual']
+
+/** Day of month a month-based schedule keeps returning to, so short months don't shift it for good. */
+export function anchorDay(cadence: Cadence, dayOfMonth: number | null | undefined, startDate: string): number | null {
+  if (!MONTH_BASED.includes(cadence)) return dayOfMonth ?? null
+  return dayOfMonth ?? Number(startDate.slice(8, 10))
+}
+
+/** First due date on or after `today`, so a resumed schedule doesn't back-fill the paused stretch. */
+export function firstDueOnOrAfter(dueDate: string, cadence: Cadence, dayOfMonth: number | null, today: string): string {
+  let date = dueDate
+  for (let guard = 0; date < today && guard < 1000; guard++) date = nextRecurringDate(date, cadence, dayOfMonth)
+  return date
+}

@@ -4,6 +4,8 @@ import type { Env } from '../index'
 import { buildFingerprint, normalizeTags } from '../utils/fingerprint'
 import { newId, now } from '../utils/id'
 import { isCalendarDate, isoDate } from '../utils/validation'
+import { anchorDay, firstDueOnOrAfter, localDateForTimezone } from '../utils/recurrence'
+import { getTimezone } from '../utils/settings'
 
 export const recurringRoutes = new Hono<{ Bindings: Env }>()
 
@@ -20,8 +22,6 @@ const scheduleSchema = z.object({
   endDate: isoDate.optional(),
   active: z.boolean().default(true),
   notifyDaysBefore: z.union([z.literal(0), z.literal(1), z.literal(3), z.literal(7)]).default(0),
-}).refine((v) => v.cadence !== 'monthly' || v.dayOfMonth !== undefined, {
-  message: 'Monthly schedules require dayOfMonth', path: ['dayOfMonth'],
 }).refine((v) => !v.endDate || v.endDate >= v.startDate, {
   message: 'End date must not be before start date', path: ['endDate'],
 })
@@ -50,7 +50,7 @@ recurringRoutes.post('/', async (c) => {
   const { id: userId } = c.get('user' as never) as { id: string }
   const parsed = scheduleSchema.safeParse(withoutNulls(await c.req.json().catch(() => null)))
   if (!parsed.success) return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 422)
-  const data = parsed.data
+  const data = { ...parsed.data, dayOfMonth: anchorDay(parsed.data.cadence, parsed.data.dayOfMonth, parsed.data.startDate) ?? undefined }
   const id = newId()
   const ts = now()
   await c.env.DB.prepare(
@@ -74,7 +74,13 @@ recurringRoutes.patch('/:id', async (c) => {
   for (const key of cleared) delete merged[key]
   const parsed = scheduleSchema.safeParse(merged)
   if (!parsed.success) return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 422)
-  const data = parsed.data
+  const dayOfMonth = anchorDay(parsed.data.cadence, parsed.data.dayOfMonth, parsed.data.startDate) ?? undefined
+  let nextDueDate = parsed.data.nextDueDate
+  if (parsed.data.active && !Number(existing.active)) {
+    const today = localDateForTimezone(new Date(), await getTimezone(c.env.DB, userId))
+    nextDueDate = firstDueOnOrAfter(nextDueDate, parsed.data.cadence, dayOfMonth ?? null, today)
+  }
+  const data = { ...parsed.data, dayOfMonth, nextDueDate }
   const ts = now()
   await c.env.DB.prepare(
     'UPDATE recurring_schedules SET name=?1,transactionType=?2,category=?3,amount=?4,account=?5,cadence=?6,startDate=?7,dayOfMonth=?8,nextDueDate=?9,endDate=?10,active=?11,notifyDaysBefore=?12,updatedAt=?13 WHERE id=?14 AND userId=?15'

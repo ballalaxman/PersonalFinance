@@ -89,6 +89,7 @@ export interface JWTPayload {
   sub: string   // userId
   email: string
   name: string
+  client?: 'mobile'
   iat: number
   exp: number
 }

@@ -1,6 +1,6 @@
 import type { Env } from './index'
 import { newId, now } from './utils/id'
-import { localDateForTimezone, nextRecurringDate, type Cadence } from './utils/recurrence'
+import { anchorDay, localDateForTimezone, nextRecurringDate, type Cadence } from './utils/recurrence'
 
 interface DueSchedule {
   id: string
@@ -8,6 +8,7 @@ interface DueSchedule {
   amount: number
   cadence: Cadence
   dayOfMonth: number | null
+  startDate: string
   nextDueDate: string
   endDate: string | null
   timezoneValue: string | null
@@ -25,7 +26,7 @@ function parseTimezone(value: string | null): string {
 
 export async function processDueSchedules(env: Env, at = new Date()): Promise<{ created: number; advanced: number }> {
   const result = await env.DB.prepare(
-    "SELECT s.id,s.userId,s.amount,s.cadence,s.dayOfMonth,s.nextDueDate,s.endDate,st.value AS timezoneValue " +
+    "SELECT s.id,s.userId,s.amount,s.cadence,s.dayOfMonth,s.startDate,s.nextDueDate,s.endDate,st.value AS timezoneValue " +
     "FROM recurring_schedules s LEFT JOIN settings st ON st.userId=s.userId AND st.key='timezone' " +
     // Only schedules that can be due in some timezone (UTC+14 is at most one day ahead).
     'WHERE s.active=1 AND s.nextDueDate <= ?1 ORDER BY s.nextDueDate ASC LIMIT 500'
@@ -35,10 +36,11 @@ export async function processDueSchedules(env: Env, at = new Date()): Promise<{ 
   let advanced = 0
   for (const schedule of result.results ?? []) {
     const localToday = localDateForTimezone(at, parseTimezone(schedule.timezoneValue))
+    const day = anchorDay(schedule.cadence, schedule.dayOfMonth, schedule.startDate)
     let dueDate = schedule.nextDueDate
     let guard = 0
     while (dueDate <= localToday && (!schedule.endDate || dueDate <= schedule.endDate) && guard++ < 24) {
-      const nextDueDate = nextRecurringDate(dueDate, schedule.cadence, schedule.dayOfMonth)
+      const nextDueDate = nextRecurringDate(dueDate, schedule.cadence, day)
       const ts = now()
       const batch = await env.DB.batch([
         env.DB.prepare(

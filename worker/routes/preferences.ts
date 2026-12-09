@@ -33,6 +33,11 @@ const preferencesSchema = z.object({
   habitReminderHour: z.number().int().min(0).max(23).nullable(),
 }).partial().strip()
 
+preferencesRoutes.get('/', async (c) => {
+  const { id: userId } = c.get('user' as never) as { id: string }
+  return c.json({ settings: await getSettings(c.env.DB, userId) })
+})
+
 // PUT /api/preferences — upsert settings for the authenticated user
 preferencesRoutes.put('/', async (c) => {
   const { id: userId } = c.get('user' as never) as { id: string }

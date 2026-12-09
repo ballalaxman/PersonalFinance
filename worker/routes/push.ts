@@ -3,7 +3,8 @@ import { z } from 'zod'
 import type { Env } from '../index'
 import { newId, now } from '../utils/id'
 import { isAllowedPushEndpoint } from '../utils/webpush'
-import { deliverToUser, vapidKeysFromEnv } from '../reminders'
+import { deliverToPhones, deliverToUser, vapidKeysFromEnv } from '../reminders'
+import { isExpoPushToken } from '../utils/expoPush'
 
 export const pushRoutes = new Hono<{ Bindings: Env }>()
 
@@ -61,5 +62,42 @@ pushRoutes.post('/test', async (c) => {
       : result.failed > 0 ? 'The push service rejected the notification. Try turning reminders off and on again.' : 'No devices have reminders turned on.'
     return c.json({ error: reason, ...result }, 422)
   }
+  return c.json({ success: true, ...result })
+})
+
+const expoTokenSchema = z.object({
+  token: z.string().refine(isExpoPushToken, 'Invalid push token'),
+  deviceLabel: z.string().max(100).optional(),
+})
+
+pushRoutes.post('/expo', async (c) => {
+  const { id: userId } = c.get('user' as never) as { id: string }
+  const parsed = expoTokenSchema.safeParse(await c.req.json().catch(() => null))
+  if (!parsed.success) return c.json({ error: 'Invalid push token' }, 422)
+  const ts = now()
+  await c.env.DB.prepare(
+    'INSERT INTO expo_push_tokens (token, userId, deviceLabel, createdAt, updatedAt) VALUES (?1, ?2, ?3, ?4, ?4) ' +
+    'ON CONFLICT(token) DO UPDATE SET userId = excluded.userId, deviceLabel = excluded.deviceLabel, updatedAt = excluded.updatedAt'
+  ).bind(parsed.data.token, userId, parsed.data.deviceLabel ?? '', ts).run()
+  return c.json({ success: true }, 201)
+})
+
+pushRoutes.delete('/expo', async (c) => {
+  const { id: userId } = c.get('user' as never) as { id: string }
+  const body = await c.req.json().catch(() => null) as { token?: string } | null
+  if (!body?.token) return c.json({ error: 'Token is required' }, 422)
+  await c.env.DB.prepare('DELETE FROM expo_push_tokens WHERE userId = ?1 AND token = ?2').bind(userId, body.token).run()
+  return c.json({ success: true })
+})
+
+pushRoutes.post('/expo/test', async (c) => {
+  const { id: userId } = c.get('user' as never) as { id: string }
+  const result = await deliverToPhones(c.env, userId, {
+    title: 'Reminders are on',
+    body: 'This phone will get bill and habit reminders.',
+    url: '/settings',
+    tag: 'test',
+  })
+  if (result.sent === 0) return c.json({ error: 'The reminder could not be delivered to this phone.', ...result }, 422)
   return c.json({ success: true, ...result })
 })
