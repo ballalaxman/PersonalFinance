@@ -14,14 +14,14 @@ import { loanRoutes } from './loans'
 interface Executed { sql: string; args: unknown[] }
 
 /** Minimal D1 stand-in: `first` answers come from `rows`, every statement is recorded. */
-function fakeDb(rows: Record<string, unknown> = {}) {
+function fakeDb(rows: Record<string, unknown> = {}, lists: Record<string, unknown[]> = {}) {
   const executed: Executed[] = []
   const statement = (sql: string) => {
     let args: unknown[] = []
     const stmt = {
       bind: (...values: unknown[]) => { args = values; return stmt },
       first: async () => { executed.push({ sql, args }); return Object.entries(rows).find(([k]) => sql.includes(k))?.[1] ?? null },
-      all: async () => { executed.push({ sql, args }); return { results: [] } },
+      all: async () => { executed.push({ sql, args }); return { results: Object.entries(lists).find(([k]) => sql.includes(k))?.[1] ?? [] } },
       run: async () => { executed.push({ sql, args }); return { meta: { changes: 1 } } },
       get sql() { return sql },
       get args() { return args },
@@ -154,6 +154,82 @@ describe('habits API', () => {
     const res = await request('/api/habits/h1/logs/2026-09-01', { method: 'PUT' })
     expect(res.status).toBe(200)
     expect(executed.find((e) => e.sql.includes('INSERT OR IGNORE INTO habit_logs'))?.args.slice(0, 3)).toEqual(['h1', 'user-1', '2026-09-01'])
+  })
+})
+
+describe('habit colours and reminders', () => {
+  const json = (body: unknown) => ({ body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } })
+  const storedHabit = { id: 'h1', userId: 'user-1', name: 'Walk', description: '', color: 'violet', frequency: 'daily', targetPerWeek: 7, archived: 0, sortOrder: 0, createdAt: '2026-09-01T00:00:00Z', updatedAt: '2026-09-01T00:00:00Z' }
+  const reminderSql = (executed: Executed[]) => executed.filter((e) => e.sql.includes('habit_reminders'))
+
+  it('accepts the new colours', async () => {
+    const { db } = fakeDb()
+    const request = appWith('/api/habits', habitRoutes as never, db)
+    const res = await request('/api/habits', { method: 'POST', ...json({ name: 'Read', frequency: 'daily', color: 'teal' }) })
+    expect(res.status).toBe(201)
+  })
+
+  it('creates a habit and its reminders together, scoped to the user', async () => {
+    const { db, executed } = fakeDb()
+    const request = appWith('/api/habits', habitRoutes as never, db)
+    const res = await request('/api/habits', { method: 'POST', ...json({ name: 'Walk', frequency: 'daily', reminders: [{ time: '07:00', days: 127 }, { time: '19:30', days: 31, enabled: false }] }) })
+    expect(res.status).toBe(201)
+    const id = executed.find((e) => e.sql.startsWith('INSERT INTO habits'))?.args[0]
+    const inserts = executed.filter((e) => e.sql.startsWith('INSERT INTO habit_reminders'))
+    expect(inserts.map((e) => e.args.slice(0, 5))).toEqual([[id, 'user-1', '07:00', 127, 1], [id, 'user-1', '19:30', 31, 0]])
+  })
+
+  it.each([
+    ['a time without a leading zero', [{ time: '7:00', days: 127 }]],
+    ['an impossible time', [{ time: '24:00', days: 127 }]],
+    ['no days', [{ time: '07:00', days: 0 }]],
+    ['too many days', [{ time: '07:00', days: 128 }]],
+    ['more than three reminders', ['06:00', '07:00', '08:00', '09:00'].map((time) => ({ time, days: 127 }))],
+    ['two reminders at the same time', [{ time: '07:00', days: 1 }, { time: '07:00', days: 2 }]],
+  ])('rejects %s without saving anything', async (_label, reminders) => {
+    const { db, executed } = fakeDb()
+    const request = appWith('/api/habits', habitRoutes as never, db)
+    const res = await request('/api/habits', { method: 'POST', ...json({ name: 'Walk', frequency: 'daily', reminders }) })
+    expect(res.status).toBe(422)
+    expect(executed).toEqual([])
+  })
+
+  it('leaves reminders alone when an edit does not send them', async () => {
+    const { db, executed } = fakeDb({ 'FROM habits WHERE id': storedHabit })
+    const request = appWith('/api/habits', habitRoutes as never, db)
+    const res = await request('/api/habits/h1', { method: 'PATCH', ...json({ name: 'Walk 40 minutes' }) })
+    expect(res.status).toBe(200)
+    expect(reminderSql(executed)).toEqual([])
+  })
+
+  it('replaces reminders when an edit sends them, even an empty list', async () => {
+    const { db, executed } = fakeDb({ 'FROM habits WHERE id': storedHabit })
+    const request = appWith('/api/habits', habitRoutes as never, db)
+    const res = await request('/api/habits/h1', { method: 'PATCH', ...json({ reminders: [] }) })
+    expect(res.status).toBe(200)
+    expect(reminderSql(executed).map((e) => [e.sql.split(' ')[0], ...e.args])).toEqual([['DELETE', 'h1', 'user-1']])
+  })
+
+  it('does not touch reminders of a habit the user does not own', async () => {
+    const { db, executed } = fakeDb()
+    const request = appWith('/api/habits', habitRoutes as never, db)
+    const res = await request('/api/habits/h9', { method: 'PATCH', ...json({ reminders: [{ time: '07:00', days: 127 }] }) })
+    expect(res.status).toBe(404)
+    expect(reminderSql(executed)).toEqual([])
+  })
+
+  it('deletes a habit with its reminders', async () => {
+    const { db, executed } = fakeDb()
+    const request = appWith('/api/habits', habitRoutes as never, db)
+    expect((await request('/api/habits/h1', { method: 'DELETE' })).status).toBe(200)
+    expect(reminderSql(executed).map((e) => e.args)).toEqual([['h1', 'user-1']])
+  })
+
+  it('lists reminders with the habits', async () => {
+    const { db } = fakeDb({}, { 'FROM habit_reminders': [{ habitId: 'h1', time: '07:00', days: 127, enabled: 1 }] })
+    const request = appWith('/api/habits', habitRoutes as never, db)
+    const body = await (await request('/api/habits', { method: 'GET' })).json() as { reminders: unknown[] }
+    expect(body.reminders).toEqual([{ habitId: 'h1', time: '07:00', days: 127, enabled: true }])
   })
 })
 

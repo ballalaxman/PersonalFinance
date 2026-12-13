@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { isInNoticeWindow, localHour, pendingHabits, planBillReminder, planHabitReminder } from './reminderPlan'
+import { dueHabitReminders, isInNoticeWindow, localHour, localMinutes, pendingHabits, planBillReminder, planHabitNudge, planHabitReminder, weekdayIndex } from './reminderPlan'
 
 const today = '2026-09-27' // Sunday
 
@@ -75,5 +75,48 @@ describe('localHour', () => {
     expect(localHour(new Date('2026-09-27T14:45:00Z'), 'Asia/Kolkata')).toBe(20)
     expect(localHour(new Date('2026-09-27T23:30:00Z'), 'Asia/Kolkata')).toBe(5)
     expect(localHour(new Date('2026-09-27T14:45:00Z'), 'Not/AZone')).toBe(14)
+  })
+})
+
+describe('habit reminders', () => {
+  const monday = '2026-09-28'
+  const walk = { id: 'walk', name: 'Walk', frequency: 'daily' as const, targetPerWeek: 7 }
+  const gym = { id: 'gym', name: 'Gym', frequency: 'weekly' as const, targetPerWeek: 2 }
+  const at = (habitId: string, time: string, days = 127) => ({ habitId, time, days })
+  const none = new Map<string, Set<string>>()
+
+  it('numbers weekdays from Monday and reads local time', () => {
+    expect(weekdayIndex(monday)).toBe(0)
+    expect(weekdayIndex(today)).toBe(6)
+    expect(localMinutes(new Date('2026-09-28T01:30:00Z'), 'Asia/Kolkata')).toBe(7 * 60)
+    expect(localMinutes(new Date('2026-09-28T01:30:00Z'), 'Not/AZone')).toBe(90)
+  })
+
+  it('fires from its time until an hour late, not before or after', () => {
+    const due = (minutes: number) => dueHabitReminders([at('walk', '07:00')], [walk], none, monday, minutes).length
+    expect(due(419)).toBe(0)
+    expect(due(420)).toBe(1)
+    expect(due(480)).toBe(1)
+    expect(due(481)).toBe(0)
+  })
+
+  it('only fires on its chosen days', () => {
+    expect(dueHabitReminders([at('walk', '07:00', 0b0011111)], [walk], none, today, 420)).toEqual([])
+    expect(dueHabitReminders([at('walk', '07:00', 0b1000000)], [walk], none, today, 420)).toHaveLength(1)
+  })
+
+  it('skips habits done today, archived habits and weekly habits that met their target', () => {
+    expect(dueHabitReminders([at('walk', '07:00')], [walk], new Map([['walk', new Set([monday])]]), monday, 420)).toEqual([])
+    expect(dueHabitReminders([at('walk', '07:00')], [], none, monday, 420)).toEqual([])
+    const wed = '2026-09-30'
+    expect(dueHabitReminders([at('gym', '07:00')], [gym], new Map([['gym', new Set([monday, '2026-09-29'])]]), wed, 420)).toEqual([])
+    expect(dueHabitReminders([at('gym', '07:00')], [gym], new Map([['gym', new Set([monday, '2026-09-21'])]]), wed, 420)).toHaveLength(1)
+  })
+
+  it('says how a weekly habit is going', () => {
+    expect(planHabitNudge(gym, new Set([monday]), '2026-09-30')).toEqual({
+      title: 'Gym', body: 'Time for it. 1 of 2 done this week.', url: '/habits', tag: 'habit-gym-2026-09-30',
+    })
+    expect(planHabitNudge(walk, new Set(), monday).body).toBe('Time for it.')
   })
 })

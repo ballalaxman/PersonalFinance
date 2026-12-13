@@ -114,3 +114,63 @@ export function localHour(at: Date, timezone: string): number {
     return at.getUTCHours()
   }
 }
+
+/** Local minutes since midnight (0–1439) in an IANA timezone; falls back to UTC for an invalid zone. */
+export function localMinutes(at: Date, timezone: string): number {
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', { timeZone: timezone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(at)
+    const value = (type: string) => Number(parts.find((p) => p.type === type)?.value)
+    return value('hour') * 60 + value('minute')
+  } catch {
+    return at.getUTCHours() * 60 + at.getUTCMinutes()
+  }
+}
+
+/** 0 = Monday … 6 = Sunday, matching the reminder days bitmask. */
+export function weekdayIndex(date: string): number {
+  return (new Date(`${date}T00:00:00Z`).getUTCDay() + 6) % 7
+}
+
+export const REMINDER_LATE_MINUTES = 60
+
+export interface HabitReminderRow { habitId: string; time: string; days: number }
+
+function weekCount(done: Set<string>, today: string): number {
+  const monday = weekStart(today)
+  let count = 0
+  for (let day = monday; day <= today; day = addDays(day, 1)) if (done.has(day)) count++
+  return count
+}
+
+/**
+ * Reminders to send now: on one of their days, at or up to an hour after their time,
+ * for a habit that is active, not done today and, if weekly, short of this week's target.
+ */
+export function dueHabitReminders(
+  reminders: HabitReminderRow[],
+  habits: HabitForReminder[],
+  doneDates: Map<string, Set<string>>,
+  today: string,
+  minutesNow: number,
+): { habit: HabitForReminder; reminder: HabitReminderRow }[] {
+  const byId = new Map(habits.map((h) => [h.id, h]))
+  const weekday = weekdayIndex(today)
+  return reminders.flatMap((reminder) => {
+    const habit = byId.get(reminder.habitId)
+    if (!habit || !(reminder.days & (1 << weekday))) return []
+    const [hour, minute] = reminder.time.split(':').map(Number)
+    const late = minutesNow - (hour * 60 + minute)
+    if (late < 0 || late > REMINDER_LATE_MINUTES) return []
+    const done = doneDates.get(habit.id) ?? new Set<string>()
+    if (done.has(today)) return []
+    if (habit.frequency === 'weekly' && weekCount(done, today) >= habit.targetPerWeek) return []
+    return [{ habit, reminder }]
+  })
+}
+
+export function planHabitNudge(habit: HabitForReminder, done: Set<string>, today: string): PushMessage {
+  const body = habit.frequency === 'weekly'
+    ? `Time for it. ${weekCount(done, today)} of ${habit.targetPerWeek} done this week.`
+    : 'Time for it.'
+  return { title: habit.name, body, url: '/habits', tag: `habit-${habit.id}-${today}` }
+}

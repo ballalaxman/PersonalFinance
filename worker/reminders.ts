@@ -4,7 +4,8 @@ import { localDateForTimezone } from './utils/recurrence'
 import { sendPush, type PushSubscriptionKeys, type VapidKeys } from './utils/webpush'
 import { sendExpoPush } from './utils/expoPush'
 import {
-  isInNoticeWindow, localHour, pendingHabits, planBillReminder, planHabitReminder,
+  dueHabitReminders, isInNoticeWindow, localHour, localMinutes, pendingHabits, planBillReminder, planHabitNudge, planHabitReminder,
+  type HabitReminderRow,
   type DueBill, type HabitForReminder, type PushMessage, type UpcomingBill,
 } from './utils/reminderPlan'
 
@@ -119,17 +120,47 @@ async function habitReminder(env: Env, userId: string, today: string) {
     env.DB.prepare('SELECT habitId, date FROM habit_logs WHERE userId = ?1 AND date >= ?2 AND date <= ?3')
       .bind(userId, weekAgo, today).all<{ habitId: string; date: string }>(),
   ])
-  const done = new Map<string, Set<string>>()
-  for (const l of logs.results ?? []) {
-    if (!done.has(l.habitId)) done.set(l.habitId, new Set())
-    done.get(l.habitId)!.add(l.date)
-  }
+  const done = groupDone(logs.results ?? [])
   const message = planHabitReminder(pendingHabits(habits.results ?? [], done, today), today)
   return { message, log: message ? [{ kind: 'habits', refId: userId, forDate: today }] : [] }
 }
 
+function groupDone(logs: { habitId: string; date: string }[]) {
+  const done = new Map<string, Set<string>>()
+  for (const l of logs) {
+    if (!done.has(l.habitId)) done.set(l.habitId, new Set())
+    done.get(l.habitId)!.add(l.date)
+  }
+  return done
+}
+
+/** One notification per habit reminder that is due now and hasn't been sent today. */
+async function habitNudges(env: Env, userId: string, today: string, minutes: number) {
+  const reminders = await env.DB.prepare('SELECT habitId, time, days FROM habit_reminders WHERE userId = ?1 AND enabled = 1')
+    .bind(userId).all<HabitReminderRow>()
+  if (!reminders.results?.length) return []
+  const weekAgo = new Date(Date.parse(`${today}T00:00:00Z`) - 7 * 86_400_000).toISOString().slice(0, 10)
+  const [habits, logs] = await Promise.all([
+    env.DB.prepare('SELECT id, name, frequency, targetPerWeek FROM habits WHERE userId = ?1 AND archived = 0')
+      .bind(userId).all<HabitForReminder>(),
+    env.DB.prepare('SELECT habitId, date FROM habit_logs WHERE userId = ?1 AND date >= ?2 AND date <= ?3')
+      .bind(userId, weekAgo, today).all<{ habitId: string; date: string }>(),
+  ])
+  const done = groupDone(logs.results ?? [])
+  const plans = []
+  for (const { habit, reminder } of dueHabitReminders(reminders.results, habits.results ?? [], done, today, minutes)) {
+    const refId = `${habit.id}@${reminder.time}`
+    if (await alreadySent(env, 'habit-reminder', refId, today)) continue
+    plans.push({
+      message: planHabitNudge(habit, done.get(habit.id) ?? new Set(), today),
+      log: [{ kind: 'habit-reminder', refId, forDate: today }],
+    })
+  }
+  return plans
+}
+
 /**
- * Cron entry point (every 15 minutes). For each user with a registered
+ * Cron entry point (every 5 minutes). For each user with a registered
  * device, sends at most one bill reminder batch and one habit nudge per
  * local day, at or after the hours chosen in Settings.
  */
@@ -151,6 +182,7 @@ export async function processReminders(env: Env, at = new Date()): Promise<{ use
       const plans = []
       if (billHour !== null && hour >= billHour) plans.push(await billReminder(env, userId, today))
       if (habitHour !== null && hour >= habitHour) plans.push(await habitReminder(env, userId, today))
+      plans.push(...await habitNudges(env, userId, today, localMinutes(at, timezone)))
 
       for (const plan of plans) {
         if (!plan.message) continue

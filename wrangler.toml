@@ -46,4 +46,4 @@ enabled = true
 # One shared scheduler processes due recurring items for every user. Due dates
 # are evaluated using each user's saved IANA timezone.
 [triggers]
-crons = ["*/15 * * * *"]
+crons = ["*/5 * * * *"]

@@ -1,3 +1,4 @@
+import type { D1Database } from '@cloudflare/workers-types'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import type { Env } from '../index'
@@ -6,7 +7,7 @@ import { isCalendarDate, isoDate } from '../utils/validation'
 
 export const habitRoutes = new Hono<{ Bindings: Env }>()
 
-export const HABIT_COLORS = ['violet', 'emerald', 'sky', 'amber', 'rose', 'slate'] as const
+export const HABIT_COLORS = ['violet', 'emerald', 'sky', 'amber', 'rose', 'slate', 'teal', 'indigo', 'orange', 'pink', 'lime', 'cyan'] as const
 
 const habitSchema = z.object({
   name: z.string().trim().min(1).max(80),
@@ -18,6 +19,40 @@ const habitSchema = z.object({
   archived: z.boolean().default(false),
   sortOrder: z.number().int().min(0).max(10_000).default(0),
 })
+
+export const MAX_REMINDERS = 3
+
+const reminderSchema = z.object({
+  time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  days: z.number().int().min(1).max(127),
+  enabled: z.boolean().default(true),
+})
+
+const remindersSchema = z.array(reminderSchema).max(MAX_REMINDERS)
+  .refine((list) => new Set(list.map((r) => r.time)).size === list.length, 'Two reminders have the same time')
+
+type Reminder = z.infer<typeof reminderSchema>
+
+/** undefined when the body has no reminders key, so clients that don't send them leave them as they are. */
+function parseReminders(body: Record<string, unknown> | null) {
+  if (!body || !('reminders' in body)) return { ok: true as const, value: undefined }
+  const parsed = remindersSchema.safeParse(body.reminders)
+  return parsed.success ? { ok: true as const, value: parsed.data } : { ok: false as const, error: parsed.error.flatten() }
+}
+
+function reminderStatements(db: D1Database, habitId: string, userId: string, reminders: Reminder[], ts: string) {
+  return [
+    db.prepare('DELETE FROM habit_reminders WHERE habitId = ?1 AND userId = ?2').bind(habitId, userId),
+    ...reminders.map((r) => db.prepare('INSERT INTO habit_reminders (habitId, userId, time, days, enabled, createdAt) VALUES (?1, ?2, ?3, ?4, ?5, ?6)')
+      .bind(habitId, userId, r.time, r.days, r.enabled ? 1 : 0, ts)),
+  ]
+}
+
+type ReminderRow = { habitId: string; time: string; days: number; enabled: number }
+
+function serializeReminder(row: ReminderRow) {
+  return { habitId: row.habitId, time: row.time, days: row.days, enabled: Boolean(row.enabled) }
+}
 
 type HabitRow = Record<string, unknown> & { archived: number; targetPerWeek: number; frequency: string }
 
@@ -45,28 +80,40 @@ habitRoutes.get('/', async (c) => {
   const to = c.req.query('to') ?? latestAllowedDate()
   if (!isCalendarDate(from) || !isCalendarDate(to)) return c.json({ error: 'Invalid date range' }, 400)
 
-  const [habits, logs] = await Promise.all([
+  const [habits, logs, reminders] = await Promise.all([
     c.env.DB.prepare('SELECT * FROM habits WHERE userId = ?1 ORDER BY archived ASC, sortOrder ASC, createdAt ASC')
       .bind(userId).all<HabitRow>(),
     c.env.DB.prepare('SELECT habitId, date FROM habit_logs WHERE userId = ?1 AND date >= ?2 AND date <= ?3 ORDER BY date ASC')
       .bind(userId, from, to).all<{ habitId: string; date: string }>(),
+    c.env.DB.prepare('SELECT habitId, time, days, enabled FROM habit_reminders WHERE userId = ?1 ORDER BY habitId, time')
+      .bind(userId).all<ReminderRow>(),
   ])
 
-  return c.json({ habits: (habits.results ?? []).map(serializeHabit), logs: logs.results ?? [] })
+  return c.json({
+    habits: (habits.results ?? []).map(serializeHabit),
+    logs: logs.results ?? [],
+    reminders: (reminders.results ?? []).map(serializeReminder),
+  })
 })
 
 habitRoutes.post('/', async (c) => {
   const { id: userId } = c.get('user' as never) as { id: string }
-  const parsed = habitSchema.safeParse(await c.req.json().catch(() => null))
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null
+  const parsed = habitSchema.safeParse(body)
   if (!parsed.success) return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 422)
+  const reminders = parseReminders(body)
+  if (!reminders.ok) return c.json({ error: 'Validation failed', details: reminders.error }, 422)
   const data = normalize(parsed.data)
   const id = newId()
   const ts = now()
-  await c.env.DB.prepare(
-    'INSERT INTO habits (id,userId,name,description,color,frequency,targetPerWeek,archived,sortOrder,createdAt,updatedAt) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)'
-  ).bind(id, userId, data.name, data.description, data.color, data.frequency, data.targetPerWeek,
-    data.archived ? 1 : 0, data.sortOrder, ts, ts).run()
-  return c.json({ habit: { id, ...data, createdAt: ts, updatedAt: ts } }, 201)
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      'INSERT INTO habits (id,userId,name,description,color,frequency,targetPerWeek,archived,sortOrder,createdAt,updatedAt) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)'
+    ).bind(id, userId, data.name, data.description, data.color, data.frequency, data.targetPerWeek,
+      data.archived ? 1 : 0, data.sortOrder, ts, ts),
+    ...reminderStatements(c.env.DB, id, userId, reminders.value ?? [], ts),
+  ])
+  return c.json({ habit: { id, ...data, createdAt: ts, updatedAt: ts }, reminders: (reminders.value ?? []).map((r) => ({ habitId: id, ...r })) }, 201)
 })
 
 habitRoutes.patch('/:id', async (c) => {
@@ -79,20 +126,28 @@ habitRoutes.patch('/:id', async (c) => {
   const body = await c.req.json().catch(() => null) as Record<string, unknown> | null
   const parsed = habitSchema.safeParse({ ...existing, archived: Boolean(existing.archived), ...(body ?? {}) })
   if (!parsed.success) return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 422)
+  const reminders = parseReminders(body)
+  if (!reminders.ok) return c.json({ error: 'Validation failed', details: reminders.error }, 422)
   const data = normalize(parsed.data)
   const ts = now()
-  await c.env.DB.prepare(
-    'UPDATE habits SET name=?1,description=?2,color=?3,frequency=?4,targetPerWeek=?5,archived=?6,sortOrder=?7,updatedAt=?8 WHERE id=?9 AND userId=?10'
-  ).bind(data.name, data.description, data.color, data.frequency, data.targetPerWeek,
-    data.archived ? 1 : 0, data.sortOrder, ts, id, userId).run()
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      'UPDATE habits SET name=?1,description=?2,color=?3,frequency=?4,targetPerWeek=?5,archived=?6,sortOrder=?7,updatedAt=?8 WHERE id=?9 AND userId=?10'
+    ).bind(data.name, data.description, data.color, data.frequency, data.targetPerWeek,
+      data.archived ? 1 : 0, data.sortOrder, ts, id, userId),
+    ...(reminders.value ? reminderStatements(c.env.DB, id, userId, reminders.value, ts) : []),
+  ])
   return c.json({ habit: { id, ...data, createdAt: existing.createdAt, updatedAt: ts } })
 })
 
-// Deletes the habit and its whole history (habit_logs cascade). Archive to keep history.
+// Deletes the habit, its reminders and its whole history (habit_logs cascade). Archive to keep history.
 habitRoutes.delete('/:id', async (c) => {
   const { id: userId } = c.get('user' as never) as { id: string }
-  const result = await c.env.DB.prepare('DELETE FROM habits WHERE id = ?1 AND userId = ?2')
-    .bind(c.req.param('id'), userId).run()
+  const id = c.req.param('id')
+  const [, result] = await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM habit_reminders WHERE habitId = ?1 AND userId = ?2').bind(id, userId),
+    c.env.DB.prepare('DELETE FROM habits WHERE id = ?1 AND userId = ?2').bind(id, userId),
+  ])
   if (!result.meta.changes) return c.json({ error: 'Not found' }, 404)
   return c.json({ success: true })
 })

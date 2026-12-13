@@ -94,6 +94,7 @@ stateRoutes.delete('/', async (c) => {
   await db.batch([
     db.prepare('DELETE FROM transaction_receipts  WHERE userId = ?1').bind(userId),
     db.prepare('DELETE FROM reminder_log          WHERE userId = ?1').bind(userId),
+    db.prepare('DELETE FROM habit_reminders       WHERE userId = ?1').bind(userId),
     db.prepare('DELETE FROM habit_logs            WHERE userId = ?1').bind(userId),
     db.prepare('DELETE FROM habits                WHERE userId = ?1').bind(userId),
     db.prepare('DELETE FROM recurring_occurrences WHERE userId = ?1').bind(userId),
